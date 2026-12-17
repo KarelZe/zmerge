@@ -22,10 +22,12 @@ prefix = "levenshtein"
 from __future__ import annotations
 
 import glob
+import os
 import re
 import tomllib
 import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from zmerge.errors import ZmergeError
@@ -34,10 +36,11 @@ from zmerge.sources import GIT_PREFIX, REPOS_DIR, GitSource, fetch
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
-    from pathlib import Path
 
 INCLUDE = "!include"
 WILDCARD_INCLUDE = "*include"
+# A nav entry standing for the pages the project's nav doesn't list, in the order of an auto-generated nav.
+AUTO = "..."
 # Looked up in this order in included directories, like Zensical does.
 CONFIG_FILE_NAMES = ("zensical.toml", "mkdocs.yml", "mkdocs.yaml")
 _YAML_SUFFIXES = frozenset({".yml", ".yaml"})
@@ -88,7 +91,15 @@ class Include:
     project: Project
 
 
-NavItem = Link | Section | Include
+@dataclass(frozen=True)
+class Auto:
+    """A nav entry that expands to the pages and discovered projects not listed elsewhere in the nav.
+
+    Written as ``"..."``. The pages are ordered like the nav Zensical generates for a project without a nav.
+    """
+
+
+NavItem = Link | Section | Include | Auto
 
 
 @dataclass(frozen=True)
@@ -102,6 +113,8 @@ class Project:
         config: The ``[project]`` table of the project's configuration.
         docs_dir: Absolute path to the project's docs directory.
         nav: Navigation of the project, or ``None`` if it has none.
+        children: Projects discovered in subdirectories of the docs directory, see ``[zmerge] discover``. They are
+            placed in the auto-generated nav, or where the nav has a ``"..."`` entry.
     """
 
     id: str
@@ -110,6 +123,7 @@ class Project:
     config: Mapping[str, Any] = field(repr=False)
     docs_dir: Path
     nav: tuple[NavItem, ...] | None = field(repr=False)
+    children: tuple[Include, ...] = field(default=(), repr=False)
 
     @property
     def root(self) -> Path:
@@ -180,7 +194,10 @@ def load_site(config_file: Path, *, update: bool = True) -> Site:
     config, zmerge = _read_config(config_file)
     if "nav" not in config:
         raise ZmergeError(f"{config_file}: the umbrella site needs a `nav` with at least one `{INCLUDE}` entry")
-    loader = _Loader(repos_dir=config_file.parent / STAGING_DIR / REPOS_DIR, update=update)
+    discover = zmerge.get("discover", False)
+    if not isinstance(discover, bool):
+        raise ZmergeError(f"{config_file}: `[zmerge] discover` must be true or false")
+    loader = _Loader(repos_dir=config_file.parent / STAGING_DIR / REPOS_DIR, update=update, discover=discover)
     nav = loader.nav(config["nav"], config_file=config_file, zmerge=zmerge, parent_prefix="")
     if not loader.prefixes:
         raise ZmergeError(f"{config_file}: the umbrella `nav` contains no `{INCLUDE}` entry")
@@ -192,8 +209,17 @@ def _iter_projects(nav: tuple[NavItem, ...] | None) -> Iterator[Project]:
         if isinstance(item, Include):
             yield item.project
             yield from _iter_projects(item.project.nav)
+            yield from _iter_projects(item.project.children)
         elif isinstance(item, Section):
             yield from _iter_projects(item.items)
+
+
+def _walk_nav(nav: tuple[NavItem, ...]) -> Iterator[NavItem]:
+    """Yield the entries of a nav and its sections, without descending into included projects."""
+    for item in nav:
+        yield item
+        if isinstance(item, Section):
+            yield from _walk_nav(item.items)
 
 
 def _read_config(config_file: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -253,11 +279,12 @@ def _validate_prefix(prefix: str, *, config_file: Path) -> str:
 class _Loader:
     """Resolve includes recursively while detecting cycles and duplicate prefixes."""
 
-    def __init__(self, *, repos_dir: Path, update: bool) -> None:
+    def __init__(self, *, repos_dir: Path, update: bool, discover: bool = False) -> None:
         self.prefixes: dict[str, Path] = {}
         self._ancestors: list[Path] = []
         self._repos_dir = repos_dir
         self._update = update
+        self._discover = discover
 
     def nav(
         self, raw: object, *, config_file: Path, zmerge: Mapping[str, Any], parent_prefix: str
@@ -273,6 +300,8 @@ class _Loader:
         self._ancestors.pop()
         if unknown := sorted(set(overrides) - used):
             raise ZmergeError(f"{config_file}: `[zmerge.projects]` lists unknown project(s) {unknown}")
+        if len(autos := [item for item in _walk_nav(items) if isinstance(item, Auto)]) > 1:
+            raise ZmergeError(f"{config_file}: `nav` may contain `{AUTO}` only once, found {len(autos)}")
         return items
 
     def _items(
@@ -310,6 +339,8 @@ class _Loader:
         parent_prefix: str,
         used: set[str],
     ) -> NavItem:
+        if isinstance(entry, str) and entry.strip() == AUTO:
+            return Auto()
         if isinstance(entry, str):
             title, value = None, entry
         elif isinstance(entry, dict) and len(entry) == 1:
@@ -367,18 +398,84 @@ class _Loader:
             )
         self.prefixes[prefix] = include_file
 
+        return self._project(
+            include_file, child_config, child_zmerge, project_id=project_id, prefix=prefix, title=title
+        )
+
+    def _project(
+        self,
+        config_file: Path,
+        config: Mapping[str, Any],
+        zmerge: Mapping[str, Any],
+        *,
+        project_id: str,
+        prefix: str,
+        title: str,
+    ) -> Include:
         nav = None
-        if "nav" in child_config:
-            nav = self.nav(child_config["nav"], config_file=include_file, zmerge=child_zmerge, parent_prefix=prefix)
+        if "nav" in config:
+            nav = self.nav(config["nav"], config_file=config_file, zmerge=zmerge, parent_prefix=prefix)
+        docs_dir = _docs_dir(config_file, config)
+        children: tuple[Include, ...] = ()
+        # Discovered projects go where the nav is generated, so a nav without `...` has no place for them.
+        if self._discover and (nav is None or any(isinstance(item, Auto) for item in _walk_nav(nav))):
+            self._ancestors.append(config_file)
+            children = tuple(self._discovered(docs_dir, config_file=config_file, config=config, parent_prefix=prefix))
+            self._ancestors.pop()
         project = Project(
             id=project_id,
             prefix=prefix,
-            config_file=include_file,
-            config=child_config,
-            docs_dir=_docs_dir(include_file, child_config),
+            config_file=config_file,
+            config=config,
+            docs_dir=docs_dir,
             nav=nav,
+            children=children,
         )
         return Include(title=title, project=project)
+
+    def _discovered(
+        self, docs_dir: Path, *, config_file: Path, config: Mapping[str, Any], parent_prefix: str
+    ) -> Iterator[Include]:
+        """Include every subdirectory of ``docs_dir`` that has a configuration file of its own.
+
+        A discovered project keeps its directory as prefix, so its URLs don't change, and its ``site_name`` as title.
+        Directories below a discovered project are left to that project.
+
+        Yields:
+            An include for each discovered project, in alphabetical order of its directory.
+
+        Raises:
+            ZmergeError: If a discovered project's prefix is invalid or already used.
+        """
+        custom_dir = config.get("theme", {}).get("custom_dir")
+        skip = {(config_file.parent / custom_dir).resolve()} if custom_dir else set()
+        for dirpath, dirnames, _ in os.walk(docs_dir, followlinks=True):
+            current = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and current / d not in skip)
+            if current == docs_dir:
+                continue
+            child_file = next((current / n for n in CONFIG_FILE_NAMES if (current / n).is_file()), None)
+            if child_file is None:
+                continue
+            dirnames[:] = []
+            child_config, child_zmerge = _read_config(child_file)
+            rel_dir = current.relative_to(docs_dir).as_posix()
+            prefix = _validate_prefix(
+                f"{parent_prefix}/{rel_dir}" if parent_prefix else rel_dir, config_file=child_file
+            )
+            if prefix in self.prefixes:
+                raise ZmergeError(
+                    f"{child_file}: discovered prefix {prefix!r} is already used by {self.prefixes[prefix]}"
+                )
+            self.prefixes[prefix] = child_file
+            yield self._project(
+                child_file,
+                child_config,
+                child_zmerge,
+                project_id=slugify(rel_dir),
+                prefix=prefix,
+                title=str(child_config["site_name"]),
+            )
 
     def _include_file(self, path: str, *, config_file: Path) -> Path:
         if not path:
