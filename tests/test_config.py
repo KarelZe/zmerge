@@ -73,7 +73,8 @@ def test_wildcard_include(make_project: Callable[..., Path]) -> None:
     assert isinstance(lev_include, Include)
     assert lev_include.project.config_file == lev
     assert isinstance(tools, Section)
-    assert [item.title for item in tools.items] == ["typer"]
+    assert [item.title for item in tools.items if isinstance(item, Include)] == ["typer"]
+    assert len(tools.items) == 1
     assert [p.prefix for p in site.projects] == ["dame", "lev", "typer"]
 
 

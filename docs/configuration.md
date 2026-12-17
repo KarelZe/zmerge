@@ -23,7 +23,8 @@ project's section, and its slug becomes the URL prefix: lev is served at `lev/`,
 Without a title, zmerge uses the project's `site_name`. Nav sections don't add to the prefix.
 
 The section uses the project's own `nav`. Without one, zmerge generates it from the folder structure like Zensical does.
-Projects can include other projects; their prefixes are nested, e.g. `lev/core`.
+Projects can include other projects; their prefixes are nested, e.g. `lev/core`. To include projects and still have
+the other pages listed automatically, use a [`...` entry](#generated-pages-next-to-includes).
 
 ## Links between projects
 
@@ -86,6 +87,53 @@ A `*include` entry includes every local project matching a glob pattern, in alph
 nav = [
   { Packages = ["*include ../packages/*/zensical.toml"] },
 ]
+```
+
+### Generated pages next to includes
+
+A `...` entry stands for the project's pages that its `nav` doesn't list, ordered like a generated nav: the index page
+first, then the other pages and folders in alphabetical order. Use it to include projects in a project whose pages are
+otherwise picked up automatically:
+
+```toml
+[project]
+site_name = "Services"
+nav = [
+  "...",
+  { Billing = "!include git+https://github.com/me/billing.git" },
+]
+```
+
+New pages show up without touching the `nav`, and Billing is served at `services/billing/`. Pages listed elsewhere in
+the `nav` aren't repeated, so you can pin some pages to the top and let `...` list the rest. A `nav` may contain `...`
+only once.
+
+### Projects inside another project's docs
+
+A project may live inside the `docs_dir` of another, e.g. a folder `services/kaneo/` with its own `zensical.toml`
+inside the docs of `services`. Its files belong to the inner project only, so they don't collide with the outer one.
+Include it like any other project, e.g. with `*include */zensical.toml`.
+
+To include such projects without a `nav` entry, enable discovery in the umbrella's configuration:
+
+```toml
+[zmerge]
+discover = true
+```
+
+zmerge then includes every folder with a `zensical.toml` or `mkdocs.yml` in the docs of a project with a generated
+`nav`, or a `nav` with a `...` entry. A discovered project takes the place of its folder in the generated nav, keeps the
+folder as its prefix, so its URLs don't change, and is titled by its `site_name`. Folders below it are left to the
+discovered project, which may discover further projects in turn. Discovery is off by default, because docs sometimes
+contain example projects that aren't meant to be merged.
+
+A folder whose pages sit next to its configuration file sets `docs_dir` and excludes the file:
+
+```toml
+[project]
+site_name = "Kaneo"
+docs_dir = "."
+exclude_docs = "zensical.toml"
 ```
 
 ### Projects with an `mkdocs.yml`
