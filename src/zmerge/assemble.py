@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 import tomli_w
 from pathspec import GitIgnoreSpec
 
-from zmerge.config import STAGING_DIR, Include, Link, Section, ZmergeError
+from zmerge.config import STAGING_DIR, Auto, Include, Link, Section, ZmergeError
 from zmerge.directives import rewrite_directives
 from zmerge.links import rewrite_links
 from zmerge.merge import merge_config, rebase
@@ -156,8 +156,11 @@ def collect_files(site: Site) -> dict[str, Source]:
         ("", site.docs_dir, site.config_file, site.config),
         *((p.prefix, p.docs_dir, p.config_file, p.config) for p in site.projects),
     ]
+    # Directories of projects that live inside another project's docs belong to the inner project only.
+    project_dirs = {path for p in site.projects for path in (p.root, p.docs_dir)}
     for prefix, docs_dir, config_file, config in sources:
         excluded = _excluded_dirs(docs_dir, config_file, config)
+        excluded |= {d for d in project_dirs if d != docs_dir and d.is_relative_to(docs_dir)}
         for rel_path, path in _walk(docs_dir, excluded):
             key = posixpath.join(prefix, rel_path) if prefix else rel_path
             if (other := files.get(key)) is not None:
@@ -271,12 +274,28 @@ def _is_url(target: str) -> bool:
 
 
 def _convert_nav(
-    items: tuple[NavItem, ...], *, prefix: str, files: Mapping[str, Source], config_file: Path
+    items: tuple[NavItem, ...],
+    *,
+    prefix: str,
+    files: Mapping[str, Source],
+    config_file: Path,
+    children: tuple[Include, ...] = (),
+    listed: frozenset[str] | None = None,
 ) -> list[Any]:
     """Convert a nav tree into Zensical's nav format with all page paths relative to the merged docs."""
+    # `...` expands to the pages of the project at `prefix` that its nav doesn't list, plus its discovered children.
+    if listed is None:
+        listed = frozenset(_listed_pages(items, prefix=prefix))
     nav: list[Any] = []
     for item in items:
-        if isinstance(item, Link):
+        if isinstance(item, Auto):
+            pages = [
+                path
+                for path, source in files.items()
+                if source.owner == prefix and path.endswith(".md") and path not in listed
+            ]
+            nav.extend(_auto_nav(prefix, pages, children=children, files=files))
+        elif isinstance(item, Link):
             target = item.target
             if not _is_url(target):
                 target = posixpath.normpath(posixpath.join(prefix, target))
@@ -284,7 +303,16 @@ def _convert_nav(
                     raise ZmergeError(f"{config_file}: nav entry {item.target!r} points to a missing page")
             nav.append(target if item.title is None else {item.title: target})
         elif isinstance(item, Section):
-            nav.append({item.title: _convert_nav(item.items, prefix=prefix, files=files, config_file=config_file)})
+            nav.append({
+                item.title: _convert_nav(
+                    item.items,
+                    prefix=prefix,
+                    files=files,
+                    config_file=config_file,
+                    children=children,
+                    listed=listed,
+                )
+            })
         else:
             nav.append({item.title: _project_nav(item, files)})
     return nav
@@ -293,18 +321,41 @@ def _convert_nav(
 def _project_nav(include: Include, files: Mapping[str, Source]) -> list[Any]:
     project: Project = include.project
     if project.nav is not None:
-        return _convert_nav(project.nav, prefix=project.prefix, files=files, config_file=project.config_file)
+        return _convert_nav(
+            project.nav,
+            prefix=project.prefix,
+            files=files,
+            config_file=project.config_file,
+            children=project.children,
+        )
     pages = [path for path, source in files.items() if source.owner == project.prefix and path.endswith(".md")]
-    if not pages:
+    if not pages and not project.children:
         raise ZmergeError(f"{project.config_file}: project has no pages in {project.docs_dir}")
-    return _auto_nav(project.prefix, pages)
+    return _auto_nav(project.prefix, pages, children=project.children, files=files)
 
 
-def _auto_nav(prefix: str, pages: list[str]) -> list[Any]:
+def _listed_pages(items: tuple[NavItem, ...], *, prefix: str) -> list[str]:
+    """Return the merged paths of the pages a nav lists, without those of included projects."""
+    listed = []
+    for item in items:
+        if isinstance(item, Link) and not _is_url(item.target):
+            listed.append(posixpath.normpath(posixpath.join(prefix, item.target)))
+        elif isinstance(item, Section):
+            listed.extend(_listed_pages(item.items, prefix=prefix))
+    return listed
+
+
+def _auto_nav(
+    prefix: str,
+    pages: list[str],
+    *,
+    children: tuple[Include, ...] = (),
+    files: Mapping[str, Source] | None = None,
+) -> list[Any]:
     """Build a nav from the folder structure, mirroring Zensical's behaviour without an explicit nav.
 
     Pages are listed without titles so Zensical uses their first heading. Index pages come first, followed by the
-    remaining pages and folders in alphabetical order.
+    remaining pages and folders in alphabetical order. Discovered ``children`` take the place of their folder.
 
     Returns:
         The nav in Zensical's format.
@@ -316,13 +367,21 @@ def _auto_nav(prefix: str, pages: list[str]) -> list[Any]:
         for directory in dirs:
             node = node.setdefault(directory + "/", {})
         node[name] = page
+    for child in children:
+        node = tree
+        *dirs, name = posixpath.relpath(child.project.prefix, prefix).split("/")
+        for directory in dirs:
+            node = node.setdefault(directory + "/", {})
+        node[name + "/"] = child
 
     def convert(node: dict[str, Any]) -> list[Any]:
         index = [node[name] for name in _INDEX_PAGES if name in node][:1]
         rest = []
         for name in sorted(node, key=lambda n: n.rstrip("/").lower()):
             value = node[name]
-            if isinstance(value, dict):
+            if isinstance(value, Include):
+                rest.append({value.title: _project_nav(value, files or {})})
+            elif isinstance(value, dict):
                 rest.append({_dir_title(name.rstrip("/")): convert(value)})
             elif value not in index:
                 rest.append(value)

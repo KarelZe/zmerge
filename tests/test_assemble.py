@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
+import tomli_w
 
 from zmerge.assemble import GENERATED_CONFIG, STAGING_DIR, _write_if_changed, assemble, collect_files
 from zmerge.config import ZmergeError, load_site
@@ -294,3 +295,154 @@ def test_write_if_changed_overwrites_non_utf8_file(tmp_path: Path) -> None:
     _write_if_changed(target, "new text")
 
     assert target.read_text(encoding="utf-8") == "new text"
+
+
+def _write_config(path: Path, site_name: str, **project: object) -> None:
+    path.write_text(tomli_w.dumps({"project": {"site_name": site_name, **project}}), encoding="utf-8")
+
+
+def test_auto_entry_mixes_generated_pages_and_includes(make_project: Callable[..., Path]) -> None:
+    make_project("billing")
+    make_project(
+        "services",
+        {"nav": ["...", {"Billing": "!include ../billing"}]},
+        files={"index.md": "# S\n", "b.md": "# B\n", "kaneo/index.md": "# K\n", "kaneo/rules.md": "# R\n"},
+    )
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]})
+
+    assemble(load_site(umbrella))
+
+    assert read_generated(umbrella)["nav"] == [
+        {
+            "Services": [
+                "services/index.md",
+                "services/b.md",
+                {"Kaneo": ["services/kaneo/index.md", "services/kaneo/rules.md"]},
+                {"Billing": ["services/billing/index.md"]},
+            ]
+        }
+    ]
+
+
+def test_auto_entry_skips_listed_pages(make_project: Callable[..., Path]) -> None:
+    make_project(
+        "lev",
+        {"nav": [{"Start": "start.md"}, {"More": ["..."]}]},
+        files={"index.md": "# lev\n", "start.md": "# Start\n", "z.md": "# Z\n"},
+    )
+    umbrella = make_project("umbrella", {"nav": [{"lev": "!include ../lev"}]})
+
+    assemble(load_site(umbrella))
+
+    assert read_generated(umbrella)["nav"] == [
+        {"lev": [{"Start": "lev/start.md"}, {"More": ["lev/index.md", "lev/z.md"]}]}
+    ]
+
+
+def test_auto_entry_only_once(make_project: Callable[..., Path]) -> None:
+    make_project("lev", {"nav": ["...", {"Again": ["..."]}]})
+    umbrella = make_project("umbrella", {"nav": [{"lev": "!include ../lev"}]})
+
+    with pytest.raises(ZmergeError, match=r"`\.\.\.` only once"):
+        load_site(umbrella)
+
+
+def test_project_inside_another_projects_docs(make_project: Callable[..., Path]) -> None:
+    services = make_project(
+        "services",
+        {"docs_dir": ".", "exclude_docs": "zensical.toml", "nav": ["index.md", "*include */zensical.toml"]},
+        files={"index.md": "# S\n", "kaneo/index.md": "# K\n"},
+        docs_dir=".",
+    )
+    _write_config(services.parent / "kaneo" / "zensical.toml", "kaneo", docs_dir=".", exclude_docs="zensical.toml")
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]})
+
+    assembly = assemble(load_site(umbrella))
+
+    assert assembly.files["services/index.md"].owner == "services"
+    assert assembly.files["services/kaneo/index.md"].owner == "services/kaneo"
+    assert read_generated(umbrella)["nav"] == [
+        {"Services": ["services/index.md", {"kaneo": ["services/kaneo/index.md"]}]}
+    ]
+
+
+def test_discover_projects_in_subdirectories(make_project: Callable[..., Path]) -> None:
+    services = make_project(
+        "services",
+        {"docs_dir": ".", "exclude_docs": "zensical.toml"},
+        files={"index.md": "# S\n", "a.md": "# A\n", "kaneo/index.md": "# K\n", "zulu/index.md": "# Z\n"},
+        docs_dir=".",
+    )
+    _write_config(
+        services.parent / "kaneo" / "zensical.toml", "Kaneo board", docs_dir=".", exclude_docs="zensical.toml"
+    )
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]}, zmerge={"discover": True})
+
+    site = load_site(umbrella)
+    assembly = assemble(site)
+
+    assert [p.prefix for p in site.projects] == ["services", "services/kaneo"]
+    assert assembly.files["services/kaneo/index.md"].owner == "services/kaneo"
+    assert read_generated(umbrella)["nav"] == [
+        {
+            "Services": [
+                "services/index.md",
+                "services/a.md",
+                {"Kaneo board": ["services/kaneo/index.md"]},
+                {"Zulu": ["services/zulu/index.md"]},
+            ]
+        }
+    ]
+
+
+def test_discover_needs_a_generated_nav(make_project: Callable[..., Path]) -> None:
+    services = make_project(
+        "services",
+        {"docs_dir": ".", "exclude_docs": "zensical.toml", "nav": ["index.md"]},
+        files={"index.md": "# S\n", "kaneo/index.md": "# K\n"},
+        docs_dir=".",
+    )
+    _write_config(services.parent / "kaneo" / "zensical.toml", "Kaneo", docs_dir=".")
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]}, zmerge={"discover": True})
+
+    assert [p.prefix for p in load_site(umbrella).projects] == ["services"]
+
+
+def test_discover_is_off_by_default(make_project: Callable[..., Path]) -> None:
+    services = make_project("services", files={"index.md": "# S\n", "kaneo/index.md": "# K\n"})
+    _write_config(services.parent / "docs" / "kaneo" / "zensical.toml", "Kaneo", docs_dir=".")
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]})
+
+    assert [p.prefix for p in load_site(umbrella).projects] == ["services"]
+
+
+def test_discover_must_be_a_bool(make_project: Callable[..., Path]) -> None:
+    make_project("lev")
+    umbrella = make_project("umbrella", {"nav": [{"lev": "!include ../lev"}]}, zmerge={"discover": "yes"})
+
+    with pytest.raises(ZmergeError, match="must be true or false"):
+        load_site(umbrella)
+
+
+def test_discover_nested_directories(make_project: Callable[..., Path]) -> None:
+    services = make_project("services", files={"index.md": "# S\n", "apps/kaneo/index.md": "# K\n"})
+    _write_config(services.parent / "docs" / "apps" / "kaneo" / "zensical.toml", "Kaneo", docs_dir=".")
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]}, zmerge={"discover": True})
+
+    assemble(load_site(umbrella))
+
+    assert read_generated(umbrella)["nav"] == [
+        {"Services": ["services/index.md", {"Apps": [{"Kaneo": ["services/apps/kaneo/index.md"]}]}]}
+    ]
+
+
+def test_discovered_prefix_collision(make_project: Callable[..., Path]) -> None:
+    make_project("other")
+    services = make_project(
+        "services", {"nav": ["...", {"kaneo": "!include ../other"}]}, files={"kaneo/index.md": "# K\n"}
+    )
+    _write_config(services.parent / "docs" / "kaneo" / "zensical.toml", "Kaneo", docs_dir=".")
+    umbrella = make_project("umbrella", {"nav": [{"Services": "!include ../services"}]}, zmerge={"discover": True})
+
+    with pytest.raises(ZmergeError, match="discovered prefix 'services/kaneo' is already used"):
+        load_site(umbrella)
